@@ -1826,19 +1826,12 @@ handle_existing_install() {
             # and venvs are reproducible and must not be copied into timestamped
             # backups; Grype alone is ~1.7GB.
             print_info "Update mode: preserving data in place; no backup copy created"
-
-            # Clear AI verdict caches on upgrade — Enzo prompts and AI
-            # discovery prompts can change between versions; stale entries
-            # served by the fast-path cache lookup would mask new behavior
-            # (b76b regression: 100% cache hit served pre-dp_ctx verdicts).
-            # ai-cache.db is also auto-wiped on AI_CACHE_SCHEMA_VERSION_INT
-            # bumps inside init_schema(); this is belt-and-suspenders and
-            # additionally handles ai-discovery.json which has no
-            # schema-version mechanism.
-            print_step "Clearing AI verdict caches (prompts may have changed)"
-            find "$HOME/.reachable/scans" -name "ai-cache.db" -delete 2>/dev/null || true
-            find "$HOME/.reachable/scans" -name "ai-discovery.json" -delete 2>/dev/null || true
-            print_ok "AI caches cleared — next scan will rebuild fresh verdicts"
+            # AI caches are kept. Every ai-cache.db entry is keyed on its prompt
+            # hash and model, so a changed prompt or model misses on its own, and
+            # init_schema() wipes on an AI_CACHE_SCHEMA_VERSION_INT bump. The
+            # update used to delete every repo's ai-cache.db and
+            # ai-discovery.json, so each plugin setup re-billed all AI work on
+            # every scanned repo (2026-11-30).
         elif [[ "$CLEAN_DATA" == false ]]; then
             # Fresh install mode without --clean - warn user
             echo ""
