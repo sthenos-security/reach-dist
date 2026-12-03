@@ -1289,6 +1289,8 @@ uninstall_managed_reachable() {
 # is. A failure after it puts venv.previous back. Success deletes venv.previous only once the renamed reachctl runs.
 # `pip uninstall` first, then a new venv, left nothing to run when pip or the network failed in between.
 RUNTIME_RETIRED=0
+# Set once record_install_manifest has written the row (REACHABLE-PLUGIN-NEXT-DESIGN §A8.8 L7).
+MANIFEST_RECORDED=0
 REACHABLE_BUILD_VENV="${REACHABLE_BUILD_VENV:-$HOME/.reachable/venv}"
 
 runtime_has_reachctl() {
@@ -1324,48 +1326,22 @@ rewrite_incoming_paths() {
     for file in "$from/bin"/*; do
         rewrite_one_incoming_path "$from" "$to" "$file"
     done
-    # The rewrite is part of the install. RECORD still has the hash of the venv.new bytes; the daemon
-    # compares every listed file to it and exits if one differs (bin/reach-agent).
-    refresh_record_digests "$from"
-}
-
-refresh_record_digests() {
-    local root="$1"
-    "${PY_BIN:-python3}" -c '
-import base64, csv, hashlib, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-for record in root.glob("lib/python*/site-packages/*.dist-info/RECORD"):
-    site = record.parents[1]
-    text = record.read_text()
-    rows = list(csv.reader(text.splitlines()))
-    changed = False
-    bindir = (root / "bin").resolve()
-    for row in rows:
-        if len(row) != 3 or not row[1].startswith("sha256="):
-            continue
-        path = (site / row[0]).resolve()
-        # Only the scripts this install rewrote. Other listed files keep the wheel digest.
-        if not path.is_file() or path.parent != bindir:
-            continue
-        data = path.read_bytes()
-        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"\x3d").decode()
-        hashed, size = "sha256=" + digest, str(len(data))
-        if hashed != row[1] or size != row[2]:
-            row[1], row[2] = hashed, size
-            changed = True
-    if not changed:
-        continue
-    out = []
-    for row in rows:
-        buf = __import__("io").StringIO()
-        csv.writer(buf, lineterminator="").writerow(row)
-        out.append(buf.getvalue())
-    record.write_text("\n".join(out) + ("\n" if text.endswith("\n") else ""))
-' "$root"
 }
 
 discard_incoming_runtime() {
     rm -rf "$HOME/.reachable/venv.new"
+}
+
+# L7: after venv.previous is moved back over a tree that already has a row, record the restored tree. An older
+# runtime without reach_agent.install_manifest is skipped: the daemon of such a build falls back to RECORD.
+rerecord_restored_runtime() {
+    local root="$HOME/.reachable/venv"
+    if ! "$root/bin/python" -I -c 'import reach_agent.install_manifest' >/dev/null 2>&1; then
+        print_info "The restored runtime has no install manifest module; no row is recorded for it."
+        return 0
+    fi
+    # Not exit-on-failure: this runs inside the EXIT trap and must keep the installer's own exit code.
+    ( record_install_manifest "$root" ) || print_error "Could not record the install manifest for the restored runtime."
 }
 
 restore_previous_runtime_on_failure() {
@@ -1379,6 +1355,11 @@ restore_previous_runtime_on_failure() {
         mv "$HOME/.reachable/venv.previous" "$HOME/.reachable/venv"
         RUNTIME_RETIRED=0
         print_warn "The upgrade did not finish: the previous runtime is back in place."
+        # L7: a row written for the new tree must not stay the latest row under the restored one.
+        if [[ "$MANIFEST_RECORDED" == 1 ]]; then
+            MANIFEST_RECORDED=0
+            rerecord_restored_runtime
+        fi
     fi
     return "$rc"
 }
@@ -1437,7 +1418,8 @@ publish_incoming_runtime() {
         print_error "The new reachctl does not run at $live/bin/reachctl. Putting the previous runtime back."
         exit 1
     fi
-    record_install_manifest "$live"
+    # The manifest is not recorded here. Doctor still installs scanners into this tree, and a row
+    # sealed before that last write makes the new daemon reject its own install.
     REACHABLE_BUILD_VENV="$live"
 }
 
@@ -1447,10 +1429,35 @@ publish_incoming_runtime() {
 record_install_manifest() {
     local root="$1"
     [[ -x "$root/bin/python" ]] || return 0
-    if ! "$root/bin/python" -c 'from reach_agent.install_manifest import record_current; record_current()'; then
+    # L4: byte-compile every .py so every .pyc is in the row. A .py that does not compile (a package's py2 or
+    # template file that is never imported) has no .pyc and is listed as is; that alone must not fail the
+    # install. compileall exits 1 for any such file, so decide by its output: every failure line must be a
+    # per-file "Error compiling". Anything else (compileall could not run, a crash) fails the install.
+    local compile_out compile_rc=0 line
+    compile_out="$("$root/bin/python" -I -m compileall -q -j 0 "$root" 2>&1)" || compile_rc=$?
+    if [[ "$compile_rc" -ne 0 ]]; then
+        if ! grep -q '^\*\*\* Error compiling' <<<"$compile_out"; then
+            print_error "Byte-compiling the runtime failed (exit $compile_rc), not on a source file."
+            exit 1
+        fi
+        while IFS= read -r line; do
+            case "$line" in
+                '*** Error compiling '*) print_warn "Not compiled (no .pyc, listed as is): ${line#\*\*\* Error compiling }" ;;
+            esac
+        done <<<"$compile_out"
+        if grep -qE '^(Traceback|[A-Za-z]*Error: .*(No module|cannot|Permission))' <<<"$compile_out"; then
+            print_error "Byte-compiling the runtime hit an error that is not a source file error."
+            exit 1
+        fi
+    fi
+    # -I: record the installed distribution, not a source tree that happens to be on sys.path.
+    # The MCP launcher is not in the wheel. It is written into this tree before the row, so the contract
+    # is written after that file exists (REACHABLE-PLUGIN-NEXT-DESIGN §A4.4).
+    if ! "$root/bin/python" -I -c 'from reach_agent.mcp_config import install_runtime_mcp_launcher; install_runtime_mcp_launcher(); from reach_agent.install_manifest import record_current; record_current()'; then
         print_error "The install manifest was not recorded. The new runtime is not in force."
         exit 1
     fi
+    MANIFEST_RECORDED=1
 }
 
 # The daemon runs on the managed venv's python. Rebuilding that venv under a
@@ -2281,7 +2288,6 @@ download_and_install() {
         fi
         print_ok "Installation complete"
         publish_incoming_runtime
-        commit_runtime
         # Write venv-initialized stamp for local wheel path
         if [[ "$HAS_VENDOR" == true ]]; then
             STAMP="$HOME/.reachable/venv/.vendor-stamp"
@@ -2644,7 +2650,6 @@ print("\n".join(
         fi
         print_ok "Installed offline from the bundle (hash-pinned, manifest-bound)"
         publish_incoming_runtime
-        commit_runtime
         configure_shell_path
         return
     fi
@@ -2682,7 +2687,6 @@ print("\n".join(
     fi
     print_ok "Installation complete"
     publish_incoming_runtime
-    commit_runtime
 
     # Write venv-initialized stamp — tells doctor not to re-resolve vendor packages.
     # Contains the list of vendor-installed packages so guarddog backfill skips them.
@@ -3287,9 +3291,14 @@ main() {
     if [[ "$INSTALL_ONLY" == true ]]; then
         print_ok "Bundle install-only complete: signed bundle verified and hash-locked wheels installed offline."
         print_info "Enclave setup, doctor, selftest, surface wiring and scans were not run."
+        commit_runtime
         return
     fi
     verify_installation
+    # Doctor has finished writing into the venv. The row is the install's last write into the tree (L1/L7),
+    # then commit_runtime drops venv.previous and clears the rollback trap, before the daemon starts.
+    record_install_manifest "$HOME/.reachable/venv"
+    commit_runtime
     run_vibe_setup
     if [[ -n "$VIBE_SETUP_FAILED" ]]; then
         print_error "REACHABLE is installed but this workspace was NOT wired: $VIBE_SETUP_FAILED"

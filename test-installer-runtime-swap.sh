@@ -94,19 +94,31 @@ run 'retire_previous_runtime; mkdir -p "$HOME/.reachable/venv"; commit_runtime; 
 echo "PASS a first install has nothing to retire"
 
 # 6. pip fills venv.new. The command path is retired once, inside publish, and only after that tree has reachctl.
-#    commit still closes each of the 3 success points.
+#    commit_runtime is not at the publish points: it follows the manifest row in main (and the install-only return).
 publish_sites="$(grep -c '^\s*publish_incoming_runtime$' "$ROOT_DIR/install.sh")"
 retire_sites="$(grep -c '^\s*retire_previous_runtime$' "$ROOT_DIR/install.sh")"
 commit_sites="$(grep -c '^\s*commit_runtime$' "$ROOT_DIR/install.sh")"
 [[ "$publish_sites" -eq 3 ]] || fail "expected publish_incoming_runtime at the 3 success points, found $publish_sites"
 [[ "$retire_sites" -eq 1 ]] || fail "expected retire_previous_runtime only inside publish, found $retire_sites"
 grep -q -- '-m venv "$REACHABLE_BUILD_VENV"' "$ROOT_DIR/install.sh" || fail "the new tree is not built at venv.new"
-grep -q 'record_install_manifest "$live"' "$ROOT_DIR/install.sh" || fail "publish does not record the install manifest"
+grep -q 'record_install_manifest "$HOME/.reachable/venv"' "$ROOT_DIR/install.sh" || fail "the install manifest is not sealed after doctor"
+if grep -n 'record_install_manifest' "$ROOT_DIR/install.sh" | grep -v 'record_install_manifest()' | grep -v 'record_install_manifest "$HOME/.reachable/venv"$' | grep -v '( record_install_manifest "$root" )' | grep -vE ':\s*#' >/dev/null; then
+  fail "the install manifest is sealed somewhere other than after doctor"
+fi
 if grep -n -- '-m venv "$HOME/.reachable/venv"' "$ROOT_DIR/install.sh" | grep -v 'venv.new' >/dev/null; then
   fail "a venv is still created on the command path"
 fi
 grep -qE '^\s*recover_interrupted_upgrade$' "$ROOT_DIR/install.sh" || fail "run_uninstall does not recover an interrupted upgrade"
-[[ "$commit_sites" -ge 3 ]] || fail "expected commit_runtime at the 3 success points (wheel, download, bundle), found $commit_sites"
+[[ "$commit_sites" -eq 2 ]] || fail "expected commit_runtime in main only (install-only return, after the manifest row), found $commit_sites"
+# L1/L7: the row is the last write into the tree, then commit. L3: RECORD is not edited.
+main_start="$(grep -n '^main() {' "$ROOT_DIR/install.sh" | cut -d: -f1)"
+ln() { awk -v s="$main_start" -v pat="$1" 'NR>s && $0 ~ pat {print NR; exit}' "$ROOT_DIR/install.sh"; }
+l_verify="$(ln '^    verify_installation$')"; l_record="$(ln '^    record_install_manifest "[$]HOME/.reachable/venv"$')"
+l_commit="$(ln '^    commit_runtime$')"; l_wire="$(ln '^    run_vibe_setup$')"
+[[ -n "$l_verify" && "$l_verify" -lt "$l_record" && "$l_record" -lt "$l_commit" && "$l_commit" -lt "$l_wire" ]] \
+  || fail "main order is not verify, record, commit, wiring ($l_verify $l_record $l_commit $l_wire)"
+! grep -q 'refresh_record_digests' "$ROOT_DIR/install.sh" || fail "RECORD is still edited (refresh_record_digests)"
+grep -q 'MANIFEST_RECORDED=1' "$ROOT_DIR/install.sh" || fail "the row is not tracked for a rollback re-record"
 
 # 7. The live tree stays while venv.new is built. publish rewrites the recorded path, swaps, and commit drops the backup.
 new_home swap
@@ -217,30 +229,18 @@ cmp -s "$HOME/.reachable/venv/bin/reachctl" "$WORK/discard-before" || fail "disc
 [[ "$(marker)" == OLD ]] || fail "discard moved the installed runtime"
 echo "PASS discarding venv.new leaves the installed runtime alone"
 
-# 14. Rewriting a script updates the wheel RECORD. The daemon stops if bin/reach-agent's digest is stale.
+# 14. L3: the path rewrite leaves the wheel's RECORD as it was (the runtime excepts rewritten bin/ scripts by path).
 new_home record
 incoming="$HOME/.reachable/venv.new"
 site="$incoming/lib/python3.14/site-packages"
 mkdir -p "$incoming/bin" "$site/reachable.dist-info"
 printf '#!/bin/sh\n# %s/bin/python\nexit 0\n' "$incoming" > "$incoming/bin/reach-agent"
-chmod +x "$incoming/bin/reach-agent"
-python3 -c '
-import base64, hashlib, pathlib, sys
-path, record = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-data = path.read_bytes()
-digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
-record.write_text("../../../bin/reach-agent,sha256=%s,%s\n" % (digest, len(data)))
-' "$incoming/bin/reach-agent" "$site/reachable.dist-info/RECORD"
+printf '../../../bin/reach-agent,sha256=WHEELDIGEST,42\n' > "$site/reachable.dist-info/RECORD"
+cp "$site/reachable.dist-info/RECORD" "$WORK/record-before"
 run 'rewrite_incoming_paths "$HOME/.reachable/venv.new" "$HOME/.reachable/venv"' >/dev/null || fail "record: rewrite failed"
-python3 -c '
-import base64, hashlib, pathlib, sys
-script, record = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).read_text().strip()
-data = script.read_bytes()
-digest = "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
-want = "../../../bin/reach-agent,%s,%s" % (digest, len(data))
-raise SystemExit(0 if record == want else 1)
-' "$incoming/bin/reach-agent" "$site/reachable.dist-info/RECORD" || fail "record: RECORD still has the pre-rewrite digest"
-echo "PASS a rewritten script's RECORD digest matches the file"
+grep -qF "$HOME/.reachable/venv/bin/python" "$incoming/bin/reach-agent" || fail "record: the script was not rewritten"
+cmp -s "$site/reachable.dist-info/RECORD" "$WORK/record-before" || fail "record: RECORD was edited"
+echo "PASS the rewrite leaves RECORD as the wheel shipped it"
 if grep -nE '^\s*if ! uninstall_managed_reachable; then' "$ROOT_DIR/install.sh" | grep -v 'uninstall_all' >/dev/null; then
   : # the explicit --uninstall flow still uses it; only the upgrade sites must not
 fi
