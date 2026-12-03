@@ -36,6 +36,8 @@ make_runtime() { # make_runtime <venv dir> <marker>: a venv whose python imports
 [ -f "$(dirname "$0")/../COMPLETE" ] || exit 1
 EOT
   chmod +x "$1/bin/python"
+  printf '#!/bin/sh\nexit 0\n' > "$1/bin/reachctl"
+  chmod +x "$1/bin/reachctl"
   touch "$1/COMPLETE"
 }
 marker() { cat "$HOME/.reachable/venv/MARKER" 2>/dev/null || echo none; }
@@ -91,12 +93,128 @@ export HOME="$WORK/first"; mkdir -p "$HOME/.reachable"
 run 'retire_previous_runtime; mkdir -p "$HOME/.reachable/venv"; commit_runtime; exit 0' >/dev/null || fail "first install failed"
 echo "PASS a first install has nothing to retire"
 
-# 6. Every place install.sh replaces the runtime retires it first and commits at the end (no `pip uninstall` first).
+# 6. pip fills venv.new. The command path is retired once, inside publish, and only after that tree has reachctl.
+#    commit still closes each of the 3 success points.
+publish_sites="$(grep -c '^\s*publish_incoming_runtime$' "$ROOT_DIR/install.sh")"
 retire_sites="$(grep -c '^\s*retire_previous_runtime$' "$ROOT_DIR/install.sh")"
 commit_sites="$(grep -c '^\s*commit_runtime$' "$ROOT_DIR/install.sh")"
-[[ "$retire_sites" -ge 2 ]] || fail "expected a retire_previous_runtime call at each of the 2 upgrade sites, found $retire_sites"
+[[ "$publish_sites" -eq 3 ]] || fail "expected publish_incoming_runtime at the 3 success points, found $publish_sites"
+[[ "$retire_sites" -eq 1 ]] || fail "expected retire_previous_runtime only inside publish, found $retire_sites"
+grep -q -- '-m venv "$REACHABLE_BUILD_VENV"' "$ROOT_DIR/install.sh" || fail "the new tree is not built at venv.new"
+if grep -n -- '-m venv "$HOME/.reachable/venv"' "$ROOT_DIR/install.sh" | grep -v 'venv.new' >/dev/null; then
+  fail "a venv is still created on the command path"
+fi
 grep -qE '^\s*recover_interrupted_upgrade$' "$ROOT_DIR/install.sh" || fail "run_uninstall does not recover an interrupted upgrade"
 [[ "$commit_sites" -ge 3 ]] || fail "expected commit_runtime at the 3 success points (wheel, download, bundle), found $commit_sites"
+
+# 7. The live tree stays while venv.new is built. publish rewrites the recorded path, swaps, and commit drops the backup.
+new_home swap
+mkdir -p "$HOME/.reachable/venv.new/bin"
+echo NEW > "$HOME/.reachable/venv.new/MARKER"
+printf 'command = %s\n' "$HOME/.reachable/venv.new" > "$HOME/.reachable/venv.new/pyvenv.cfg"
+printf '#!/bin/sh\nexit 0\n' > "$HOME/.reachable/venv.new/bin/reachctl"
+chmod +x "$HOME/.reachable/venv.new/bin/reachctl"
+[[ "$(marker)" == OLD ]] || fail "swap setup: the live runtime was already moved"
+run 'publish_incoming_runtime; commit_runtime' >/dev/null || fail "swap: publish failed"
+[[ "$(marker)" == NEW ]] || fail "swap: the new runtime is not on the command path ($(marker))"
+[[ ! -e "$HOME/.reachable/venv.new" ]] || fail "swap: venv.new is still there"
+[[ ! -e "$HOME/.reachable/venv.previous" ]] || fail "swap: the backup was left behind"
+grep -qF "$HOME/.reachable/venv.new" "$HOME/.reachable/venv/pyvenv.cfg" && fail "swap: pyvenv.cfg still names venv.new"
+grep -qF "$HOME/.reachable/venv" "$HOME/.reachable/venv/pyvenv.cfg" || fail "swap: pyvenv.cfg was not rewritten to the command path"
+echo "PASS publish keeps the command path until the new reachctl runs, then rewrites and swaps"
+
+# 8. A new tree with no working reachctl is discarded. The installed runtime stays.
+new_home noreach
+mkdir -p "$HOME/.reachable/venv.new/bin"
+echo INCOMING > "$HOME/.reachable/venv.new/MARKER"
+set +e
+out="$(run 'publish_incoming_runtime')"
+rc=$?
+set -e
+[[ $rc -ne 0 ]] || fail "missing reachctl: publish succeeded"
+[[ "$(marker)" == OLD ]] || fail "missing reachctl: the installed runtime was moved ($(marker))"
+[[ ! -e "$HOME/.reachable/venv.new" ]] || fail "missing reachctl: venv.new was left behind"
+grep -q 'left in place' <<<"$out" || fail "missing reachctl: the user is not told: $out"
+echo "PASS a new tree without reachctl does not take the command path"
+
+# 9. The renamed reachctl does not run: the previous runtime comes back.
+new_home badrename
+mkdir -p "$HOME/.reachable/venv.new/bin"
+printf '#!/bin/sh\ncase "$0" in *venv.new*) exit 0 ;; *) exit 1 ;; esac\n' > "$HOME/.reachable/venv.new/bin/reachctl"
+chmod +x "$HOME/.reachable/venv.new/bin/reachctl"
+set +e
+out="$(run 'publish_incoming_runtime')"
+rc=$?
+set -e
+[[ $rc -ne 0 ]] || fail "bad rename: publish succeeded: $out"
+[[ "$(marker)" == OLD ]] || fail "bad rename: the previous runtime is not back ($(marker)): $out"
+[[ ! -e "$HOME/.reachable/venv.previous" ]] || fail "bad rename: the backup name is still there"
+grep -q 'previous runtime' <<<"$out" || fail "bad rename: the user is not told: $out"
+echo "PASS a renamed reachctl that does not run puts the previous runtime back"
+
+# 10. reachctl is present and does not run. Same result as a missing one: the command path stays.
+new_home exits
+mkdir -p "$HOME/.reachable/venv.new/bin"
+printf '#!/bin/sh\nexit 1\n' > "$HOME/.reachable/venv.new/bin/reachctl"
+chmod +x "$HOME/.reachable/venv.new/bin/reachctl"
+before="$(cat "$HOME/.reachable/venv/bin/reachctl")"
+set +e
+out="$(run 'publish_incoming_runtime')"
+rc=$?
+set -e
+[[ $rc -ne 0 ]] || fail "failing reachctl: publish succeeded"
+[[ "$(marker)" == OLD ]] || fail "failing reachctl: the installed runtime was moved ($(marker))"
+[[ "$(cat "$HOME/.reachable/venv/bin/reachctl")" == "$before" ]] || fail "failing reachctl: the installed reachctl changed"
+[[ ! -e "$HOME/.reachable/venv.new" ]] || fail "failing reachctl: venv.new was left behind"
+echo "PASS a reachctl that fails does not replace the installed one"
+
+# 11. Rewriting venv.new does not touch the live tree. Text scripts move to the command path; a binary is left as it is.
+new_home scoped
+live_reachctl="$HOME/.reachable/venv/bin/reachctl"
+printf '#!/bin/sh\n# %s\nexit 0\n' "$HOME/.reachable/venv.new" > "$live_reachctl"
+chmod +x "$live_reachctl"
+cp "$live_reachctl" "$WORK/live-reachctl-before"
+mkdir -p "$HOME/.reachable/venv.new/bin"
+printf '#!/bin/sh\n# %s/bin/python\nexit 0\n' "$HOME/.reachable/venv.new" > "$HOME/.reachable/venv.new/bin/reachctl"
+chmod +x "$HOME/.reachable/venv.new/bin/reachctl"
+printf 'VIRTUAL_ENV="%s"\n' "$HOME/.reachable/venv.new" > "$HOME/.reachable/venv.new/bin/activate"
+printf 'keep\0%s' "$HOME/.reachable/venv.new" > "$HOME/.reachable/venv.new/bin/payload"
+run 'rewrite_incoming_paths "$HOME/.reachable/venv.new" "$HOME/.reachable/venv"' >/dev/null || fail "rewrite failed"
+cmp -s "$live_reachctl" "$WORK/live-reachctl-before" || fail "rewrite changed the live reachctl"
+grep -qF "$HOME/.reachable/venv.new" "$HOME/.reachable/venv.new/bin/reachctl" && fail "incoming reachctl still names venv.new"
+grep -qF "$HOME/.reachable/venv/bin/python" "$HOME/.reachable/venv.new/bin/reachctl" || fail "incoming reachctl was not rewritten"
+grep -qF "$HOME/.reachable/venv.new" "$HOME/.reachable/venv.new/bin/activate" && fail "activate still names venv.new"
+grep -qF "VIRTUAL_ENV=\"$HOME/.reachable/venv\"" "$HOME/.reachable/venv.new/bin/activate" || fail "activate was not rewritten"
+python3 -c 'import pathlib,sys; d=pathlib.Path(sys.argv[1]).read_bytes(); sys.exit(0 if b"\0" in d and sys.argv[2].encode() in d else 1)' \
+  "$HOME/.reachable/venv.new/bin/payload" "$HOME/.reachable/venv.new" \
+  || fail "a binary script was rewritten"
+echo "PASS path rewrite stays inside venv.new and skips binaries"
+
+# 12. First install: there is no command path yet. publish renames venv.new onto it and rewrites the recorded path.
+export HOME="$WORK/first-publish"
+mkdir -p "$HOME/.reachable/venv.new/bin"
+printf '#!/bin/sh\n# %s/bin/python\nexit 0\n' "$HOME/.reachable/venv.new" > "$HOME/.reachable/venv.new/bin/reachctl"
+chmod +x "$HOME/.reachable/venv.new/bin/reachctl"
+printf 'command = %s\n' "$HOME/.reachable/venv.new" > "$HOME/.reachable/venv.new/pyvenv.cfg"
+[[ ! -e "$HOME/.reachable/venv" ]] || fail "first publish: a command path already existed"
+run 'publish_incoming_runtime' >/dev/null || fail "first publish failed"
+[[ -x "$HOME/.reachable/venv/bin/reachctl" ]] || fail "first publish: reachctl is not on the command path"
+[[ ! -e "$HOME/.reachable/venv.new" ]] || fail "first publish: venv.new is still there"
+[[ ! -e "$HOME/.reachable/venv.previous" ]] || fail "first publish: a backup was created from nothing"
+grep -qF "$HOME/.reachable/venv.new" "$HOME/.reachable/venv/bin/reachctl" && fail "first publish: reachctl still names venv.new"
+grep -qF "$HOME/.reachable/venv/bin/python" "$HOME/.reachable/venv/bin/reachctl" || fail "first publish: reachctl was not rewritten"
+echo "PASS a first install publishes venv.new onto the command path"
+
+# 13. Throwing away a half-built venv.new leaves the installed reachctl in place.
+new_home discard
+cp "$HOME/.reachable/venv/bin/reachctl" "$WORK/discard-before"
+mkdir -p "$HOME/.reachable/venv.new/bin"
+echo HALF > "$HOME/.reachable/venv.new/bin/reachctl"
+run 'discard_incoming_runtime' >/dev/null || fail "discard failed"
+[[ ! -e "$HOME/.reachable/venv.new" ]] || fail "discard: venv.new is still there"
+cmp -s "$HOME/.reachable/venv/bin/reachctl" "$WORK/discard-before" || fail "discard changed the installed reachctl"
+[[ "$(marker)" == OLD ]] || fail "discard moved the installed runtime"
+echo "PASS discarding venv.new leaves the installed runtime alone"
 if grep -nE '^\s*if ! uninstall_managed_reachable; then' "$ROOT_DIR/install.sh" | grep -v 'uninstall_all' >/dev/null; then
   : # the explicit --uninstall flow still uses it; only the upgrade sites must not
 fi

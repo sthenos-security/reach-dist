@@ -1092,7 +1092,7 @@ _vendor_import_needs_dependency_tree() {
 
 _verify_vendor_wheels_import() {
     local vendor_dir="$1"
-    local py="$HOME/.reachable/venv/bin/python"
+    local py="${REACHABLE_BUILD_VENV:-$HOME/.reachable/venv}/bin/python"
     local whl base pkg mod err
     for whl in "$vendor_dir"/*.whl; do
         [ -f "$whl" ] || continue
@@ -1282,14 +1282,52 @@ uninstall_managed_reachable() {
     "$venv_python" -u -m pip uninstall reachable -y
 }
 
-# An upgrade never leaves the machine without a runtime. The old venv is moved aside to venv.previous (it cannot be
-# built next to the old one and renamed: a venv's scripts carry its own path), the new one is built at the real path,
-# a failure at any point puts the old one back, and success deletes it. `pip uninstall` first, then a new venv, left
-# nothing to run when pip or the network failed in between, and `--uninstall` then refused for want of a runtime.
+# An upgrade never takes the command path away while the new runtime is being built. Commands keep using
+# ~/.reachable/venv. pip fills ~/.reachable/venv.new. Only after that tree's reachctl runs are its recorded paths
+# rewritten to ~/.reachable/venv (a venv script remembers the directory it was created in), the old tree moved to
+# venv.previous, and venv.new renamed to venv. A failure before that rename leaves the installed runtime where it
+# is. A failure after it puts venv.previous back. Success deletes venv.previous only once the renamed reachctl runs.
+# `pip uninstall` first, then a new venv, left nothing to run when pip or the network failed in between.
 RUNTIME_RETIRED=0
+REACHABLE_BUILD_VENV="${REACHABLE_BUILD_VENV:-$HOME/.reachable/venv}"
+
+runtime_has_reachctl() {
+    [[ -x "$1/bin/reachctl" ]] || return 1
+    "$1/bin/reachctl" version >/dev/null 2>&1
+}
 
 runtime_is_complete() {
-    "$1/bin/python" -c "import reachable" >/dev/null 2>&1
+    "$1/bin/python" -c "import reachable" >/dev/null 2>&1 && runtime_has_reachctl "$1"
+}
+
+# pyvenv.cfg and the scripts in bin/ record the directory python -m venv was given. Rewrite that prefix to the
+# command path before the tree is renamed, so reachctl's first line is ~/.reachable/venv/bin/python.
+rewrite_one_incoming_path() {
+    local from="$1" to="$2" file="$3"
+    [[ -f "$file" && ! -L "$file" ]] || return 0
+    "${PY_BIN:-python3}" -c '
+import pathlib, sys
+src, dst, path = sys.argv[1:]
+file = pathlib.Path(path)
+data = file.read_bytes()
+needle = src.encode()
+if b"\0" in data or needle not in data:
+    raise SystemExit(0)
+file.write_bytes(data.replace(needle, dst.encode()))
+' "$from" "$to" "$file"
+}
+
+rewrite_incoming_paths() {
+    local from="$1" to="$2" file
+    rewrite_one_incoming_path "$from" "$to" "$from/pyvenv.cfg"
+    [[ -d "$from/bin" ]] || return 0
+    for file in "$from/bin"/*; do
+        rewrite_one_incoming_path "$from" "$to" "$file"
+    done
+}
+
+discard_incoming_runtime() {
+    rm -rf "$HOME/.reachable/venv.new"
 }
 
 restore_previous_runtime_on_failure() {
@@ -1339,11 +1377,36 @@ commit_runtime() {
     fi
 }
 
+# The new tree is already installed at venv.new and its reachctl has run. Rewrite its paths, stop the daemon, move
+# the old tree aside, and rename venv.new onto the command path. Refuse to do any of that when the new reachctl is
+# missing. After the rename, the command path's reachctl must run or the old tree comes back.
+publish_incoming_runtime() {
+    local incoming="$HOME/.reachable/venv.new"
+    local live="$HOME/.reachable/venv"
+    if ! runtime_has_reachctl "$incoming"; then
+        print_error "The new runtime has no working reachctl at $incoming/bin/reachctl. The installed runtime was left in place."
+        discard_incoming_runtime
+        exit 1
+    fi
+    rewrite_incoming_paths "$incoming" "$live"
+    stop_managed_daemon
+    retire_previous_runtime
+    if ! mv "$incoming" "$live"; then
+        print_error "Could not move the new runtime into $live."
+        exit 1
+    fi
+    if ! runtime_has_reachctl "$live"; then
+        print_error "The new reachctl does not run at $live/bin/reachctl. Putting the previous runtime back."
+        exit 1
+    fi
+    REACHABLE_BUILD_VENV="$live"
+}
+
 # The daemon runs on the managed venv's python. Rebuilding that venv under a
 # running daemon leaves it executing deleted code: on 2026-10-26 (Linux,
 # b243) pid 12423 survived two venv rebuilds, its log stayed empty, and
 # status was served by a process whose runtime no longer existed. Stop it
-# before the venv is touched; `reachctl vibe wire-workspace` (run_vibe_setup)
+# immediately before the old tree is moved aside; `reachctl vibe wire-workspace` (run_vibe_setup)
 # starts it again on the new runtime, and restarts a survivor by itself when
 # the runtime identity it recorded no longer matches (reach_agent/cli.py).
 # The pid files a Reachable daemon can have, wherever the platform put its runtime folder. The daemon's pid file is
@@ -1471,7 +1534,7 @@ run_pip_with_retries() {
         log_event "PIP start label=\"$label\" attempt=$attempt/$max_attempts"
         if [[ "$REACHABLE_PIP_VERBOSE" == "1" ]]; then
             PYTHONUNBUFFERED=1 \
-                PIP_CONFIG_FILE="$HOME/.reachable/venv/pip.conf" \
+                PIP_CONFIG_FILE="${REACHABLE_BUILD_VENV:-$HOME/.reachable/venv}/pip.conf" \
                 PIP_CACHE_DIR="$REACHABLE_PIP_CACHE_DIR" \
                 "$@" 2>&1 | tee "$attempt_log"
             rc=${PIPESTATUS[0]}
@@ -1481,7 +1544,7 @@ run_pip_with_retries() {
             local next_progress
             next_progress=$((started_at + REACHABLE_INSTALL_PROGRESS_INTERVAL))
             PYTHONUNBUFFERED=1 \
-                PIP_CONFIG_FILE="$HOME/.reachable/venv/pip.conf" \
+                PIP_CONFIG_FILE="${REACHABLE_BUILD_VENV:-$HOME/.reachable/venv}/pip.conf" \
                 PIP_CACHE_DIR="$REACHABLE_PIP_CACHE_DIR" \
                 "$@" > "$attempt_log" 2>&1 &
             pip_pid=$!
@@ -2075,6 +2138,12 @@ download_and_install() {
         return
     fi
 
+    # Build beside the command path. A killed earlier upgrade is put back first, and a half-built venv.new is
+    # not a runtime, so it goes away before this build starts.
+    REACHABLE_BUILD_VENV="$HOME/.reachable/venv.new"
+    recover_interrupted_upgrade
+    discard_incoming_runtime
+
     # If local wheel provided, use it directly
     if [[ -n "$LOCAL_WHEEL" ]]; then
         print_step "Installing from local wheel"
@@ -2086,18 +2155,19 @@ download_and_install() {
         
         print_info "File: $LOCAL_WHEEL"
         
-        # Uninstall previous managed version
-        if managed_reachable_version &> /dev/null; then
+        if managed_reachable_version >/dev/null 2>&1; then
             print_step "Replacing the previous installation"
-            stop_managed_daemon
-            retire_previous_runtime
-            print_ok "Previous version set aside (it comes back if this install fails)"
+            print_info "The current runtime stays in place until the new reachctl runs."
         fi
         
-        # Install into venv
+        # Install into venv.new. The command path is still the existing venv.
         print_step "Installing reachable"
-        "$PY_BIN" -m venv "$HOME/.reachable/venv"
-        configure_venv_pip_config
+        if ! "$PY_BIN" -m venv "$REACHABLE_BUILD_VENV" 2>&1; then
+            print_error "Failed to create virtual environment"
+            discard_incoming_runtime
+            exit 1
+        fi
+        configure_venv_pip_config "$REACHABLE_BUILD_VENV"
         # No `pip install --upgrade pip`: it was the one unpinned download from the index, run before the hash-pinned
         # installs (2026-11-28 review, I-8). The venv's own pip (CPython 3.11+ ships 22.3 or newer) installs
         # `--require-hashes -r`, as the air-gap bundle path always has. test-installer-no-pip-upgrade.sh.
@@ -2129,11 +2199,12 @@ download_and_install() {
             # Intentional word-splitting: one argument per package name.
             # shellcheck disable=SC2046
             if ! run_pip_with_retries "Installing vendor wheels" "$REACHABLE_PIP_ATTEMPTS" \
-                "$HOME/.reachable/venv/bin/python" -u -m pip install \
+                "$REACHABLE_BUILD_VENV/bin/python" -u -m pip install \
                     --no-deps --force-reinstall --no-index \
                     --find-links "$WHEEL_DIR/vendor/" \
                     $(_vendor_package_names "$WHEEL_DIR/vendor"); then
                 print_error "Vendor wheel install failed — aborting"
+                discard_incoming_runtime
                 exit 1
             fi
             _verify_vendor_wheels_import "$WHEEL_DIR/vendor"
@@ -2145,7 +2216,7 @@ download_and_install() {
         # Intentional word-splitting for optional pip flags.
         # shellcheck disable=SC2086,SC2046
         if ! run_pip_with_retries "Installing REACHABLE wheel dependencies" "$REACHABLE_PIP_ATTEMPTS" \
-            "$HOME/.reachable/venv/bin/python" -u -m pip install \
+            "$REACHABLE_BUILD_VENV/bin/python" -u -m pip install \
             $VENDOR_FIND_LINKS \
             $(_vendor_only_binary_flags "$WHEEL_DIR/vendor") \
             "$LOCAL_WHEEL"; then
@@ -2154,9 +2225,11 @@ download_and_install() {
                 print_error "Vendor wheels were pre-installed but pip still failed."
                 print_error "Report to: info@sthenosec.com"
             fi
+            discard_incoming_runtime
             exit 1
         fi
         print_ok "Installation complete"
+        publish_incoming_runtime
         commit_runtime
         # Write venv-initialized stamp for local wheel path
         if [[ "$HAS_VENDOR" == true ]]; then
@@ -2436,28 +2509,26 @@ print("\n".join(
     trap - EXIT
 
 
-    # Uninstall previous managed version
-    if managed_reachable_version &> /dev/null; then
+    if managed_reachable_version >/dev/null 2>&1; then
         print_step "Replacing the previous installation"
-        stop_managed_daemon
-        retire_previous_runtime
-        print_ok "Previous version set aside (it comes back if this install fails)"
+        print_info "The current runtime stays in place until the new reachctl runs."
     fi
 
-    # Install into venv
+    # Install into venv.new. The command path is still the existing venv.
     if [[ "$REACHABLE_INSTALLER_AGENT_SETUP" == "1" ]]; then
         print_step "Installing reachable v$VERSION"
     else
         print_step "Installing REACHABLE v$VERSION"
     fi
-    if ! "$PY_BIN" -m venv "$HOME/.reachable/venv" 2>&1; then
+    if ! "$PY_BIN" -m venv "$REACHABLE_BUILD_VENV" 2>&1; then
         print_error "Failed to create virtual environment"
         if [[ "$OS" == "linux" ]]; then
             echo "  Try: sudo apt install python3-venv python3-dev"
         fi
+        discard_incoming_runtime
         exit 1
     fi
-    configure_venv_pip_config
+    configure_venv_pip_config "$REACHABLE_BUILD_VENV"
     # No `pip install --upgrade pip`: it was the one unpinned download from the index, run before the hash-pinned
     # installs (2026-11-28 review, I-8). The venv's own pip (CPython 3.11+ ships 22.3 or newer) installs
     # `--require-hashes -r`, as the air-gap bundle path always has. test-installer-no-pip-upgrade.sh.
@@ -2478,6 +2549,7 @@ print("\n".join(
             # platform without vendor wheels. Flipping HAS_VENDOR_REMOTE back
             # to false here is the same silence the OS gate above produced.
             print_error "Vendor archive $VENDOR_ARCHIVE contains no wheels — aborting"
+            discard_incoming_runtime
             exit 1
         fi
     fi
@@ -2492,11 +2564,12 @@ print("\n".join(
         # Intentional word-splitting: one argument per package name.
         # shellcheck disable=SC2046
         if ! run_pip_with_retries "Installing vendor wheels" "$REACHABLE_PIP_ATTEMPTS" \
-            "$HOME/.reachable/venv/bin/python" -u -m pip install \
+            "$REACHABLE_BUILD_VENV/bin/python" -u -m pip install \
                 --no-deps --force-reinstall --no-index \
                 --find-links vendor/ \
                 $(_vendor_package_names vendor); then
             print_error "Vendor wheel install failed — aborting"
+            discard_incoming_runtime
             exit 1
         fi
         _verify_vendor_wheels_import vendor/
@@ -2513,18 +2586,21 @@ print("\n".join(
         # the lock is complete (the builder proved it resolves); letting pip
         # re-resolve breaks on 3.14, where guarddog declares pygit2<1.19.
         if ! run_pip_with_retries "Installing from the bundle's signed lock" 1 \
-            "$HOME/.reachable/venv/bin/python" -u -m pip install --no-deps --require-hashes \
+            "$REACHABLE_BUILD_VENV/bin/python" -u -m pip install --no-deps --require-hashes \
                 -r "$REACHABLE_AIRGAP_BUNDLE_ROOT/wheelhouse/requirements.lock"; then
+            discard_incoming_runtime
             exit 1
         fi
         print_ok "Installed offline from the bundle (hash-pinned, manifest-bound)"
+        publish_incoming_runtime
         commit_runtime
         configure_shell_path
         return
     fi
     if [[ "$CONSTRAINTS_MODE" == "hash" ]]; then
         if ! run_pip_with_retries "Installing hash-pinned dependencies" "$REACHABLE_PIP_ATTEMPTS" \
-            "$HOME/.reachable/venv/bin/python" -u -m pip install --require-hashes -r constraints.txt; then
+            "$REACHABLE_BUILD_VENV/bin/python" -u -m pip install --require-hashes -r constraints.txt; then
+            discard_incoming_runtime
             exit 1
         fi
         print_ok "Dependency install verified from hash-pinned constraints"
@@ -2541,7 +2617,7 @@ print("\n".join(
     # Intentional word-splitting for optional pip flags.
     # shellcheck disable=SC2086,SC2046
     if ! run_pip_with_retries "Installing REACHABLE wheel" "$REACHABLE_PIP_ATTEMPTS" \
-        "$HOME/.reachable/venv/bin/python" -u -m pip install \
+        "$REACHABLE_BUILD_VENV/bin/python" -u -m pip install \
         $VENDOR_FIND_LINKS_REMOTE \
         $(_vendor_only_binary_flags vendor/) \
         $CONSTRAINTS_FLAG "$WHEEL_FILE"; then
@@ -2550,9 +2626,11 @@ print("\n".join(
             print_error "Vendor wheels were pre-installed but pip still failed."
             print_error "Report to: info@sthenosec.com"
         fi
+        discard_incoming_runtime
         exit 1
     fi
     print_ok "Installation complete"
+    publish_incoming_runtime
     commit_runtime
 
     # Write venv-initialized stamp — tells doctor not to re-resolve vendor packages.

@@ -80,8 +80,10 @@ grep -Fq 'VERIFY_VENV="$(mktemp -d "$REACHABLE_TMP_ROOT/verify-venv.XXXXXX")"' "
 full_line=$(grep -n '"$VERIFIER_PY" verify_release_manifest.py' "$INSTALLER" | tail -1 | cut -d: -f1 || true)
 statement_line=$(grep -n 'if ! verify_current_release_statement "$VERSION"; then' "$INSTALLER" | tail -1 | cut -d: -f1 || true)
 # 2026-11-28: the previous runtime is set aside (venv.previous, restored if the install fails), not removed.
+# 2026-12-03: that set-aside happens only after venv.new has a working reachctl. The line below is the
+# announcement; the command path is still untouched. The new tree is built at venv.new, not on that path.
 remove_line=$(grep -n 'print_step "Replacing the previous installation"' "$INSTALLER" | tail -1 | cut -d: -f1 || true)
-venv_line=$(grep -n '"$PY_BIN" -m venv "$HOME/.reachable/venv"' "$INSTALLER" | tail -1 | cut -d: -f1 || true)
+venv_line=$(grep -n '"$PY_BIN" -m venv "$REACHABLE_BUILD_VENV"' "$INSTALLER" | tail -1 | cut -d: -f1 || true)
 [[ -n "$full_line" && -n "$statement_line" && -n "$remove_line" && -n "$venv_line" ]] \
     || fail "could not locate full verify ($full_line), statement ($statement_line), removal ($remove_line), venv ($venv_line)"
 (( full_line < remove_line && statement_line < remove_line && remove_line < venv_line )) \
