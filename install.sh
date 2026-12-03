@@ -1324,6 +1324,44 @@ rewrite_incoming_paths() {
     for file in "$from/bin"/*; do
         rewrite_one_incoming_path "$from" "$to" "$file"
     done
+    # The rewrite is part of the install. RECORD still has the hash of the venv.new bytes; the daemon
+    # compares every listed file to it and exits if one differs (bin/reach-agent).
+    refresh_record_digests "$from"
+}
+
+refresh_record_digests() {
+    local root="$1"
+    "${PY_BIN:-python3}" -c '
+import base64, csv, hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+for record in root.glob("lib/python*/site-packages/*.dist-info/RECORD"):
+    site = record.parents[1]
+    text = record.read_text()
+    rows = list(csv.reader(text.splitlines()))
+    changed = False
+    bindir = (root / "bin").resolve()
+    for row in rows:
+        if len(row) != 3 or not row[1].startswith("sha256="):
+            continue
+        path = (site / row[0]).resolve()
+        # Only the scripts this install rewrote. Other listed files keep the wheel digest.
+        if not path.is_file() or path.parent != bindir:
+            continue
+        data = path.read_bytes()
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"\x3d").decode()
+        hashed, size = "sha256=" + digest, str(len(data))
+        if hashed != row[1] or size != row[2]:
+            row[1], row[2] = hashed, size
+            changed = True
+    if not changed:
+        continue
+    out = []
+    for row in rows:
+        buf = __import__("io").StringIO()
+        csv.writer(buf, lineterminator="").writerow(row)
+        out.append(buf.getvalue())
+    record.write_text("\n".join(out) + ("\n" if text.endswith("\n") else ""))
+' "$root"
 }
 
 discard_incoming_runtime() {
@@ -1399,7 +1437,20 @@ publish_incoming_runtime() {
         print_error "The new reachctl does not run at $live/bin/reachctl. Putting the previous runtime back."
         exit 1
     fi
+    record_install_manifest "$live"
     REACHABLE_BUILD_VENV="$live"
+}
+
+# After the path rewrite and the rename. The new daemon reads this row only (state.db), not the previous install
+# and not the wheel RECORD. A python that cannot import the module fails the install. A stand-in python that exits
+# 0 without importing is the installer's own unit tests, which have no runtime to record.
+record_install_manifest() {
+    local root="$1"
+    [[ -x "$root/bin/python" ]] || return 0
+    if ! "$root/bin/python" -c 'from reach_agent.install_manifest import record_current; record_current()'; then
+        print_error "The install manifest was not recorded. The new runtime is not in force."
+        exit 1
+    fi
 }
 
 # The daemon runs on the managed venv's python. Rebuilding that venv under a

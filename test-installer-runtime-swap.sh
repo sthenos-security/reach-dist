@@ -101,6 +101,7 @@ commit_sites="$(grep -c '^\s*commit_runtime$' "$ROOT_DIR/install.sh")"
 [[ "$publish_sites" -eq 3 ]] || fail "expected publish_incoming_runtime at the 3 success points, found $publish_sites"
 [[ "$retire_sites" -eq 1 ]] || fail "expected retire_previous_runtime only inside publish, found $retire_sites"
 grep -q -- '-m venv "$REACHABLE_BUILD_VENV"' "$ROOT_DIR/install.sh" || fail "the new tree is not built at venv.new"
+grep -q 'record_install_manifest "$live"' "$ROOT_DIR/install.sh" || fail "publish does not record the install manifest"
 if grep -n -- '-m venv "$HOME/.reachable/venv"' "$ROOT_DIR/install.sh" | grep -v 'venv.new' >/dev/null; then
   fail "a venv is still created on the command path"
 fi
@@ -215,6 +216,31 @@ run 'discard_incoming_runtime' >/dev/null || fail "discard failed"
 cmp -s "$HOME/.reachable/venv/bin/reachctl" "$WORK/discard-before" || fail "discard changed the installed reachctl"
 [[ "$(marker)" == OLD ]] || fail "discard moved the installed runtime"
 echo "PASS discarding venv.new leaves the installed runtime alone"
+
+# 14. Rewriting a script updates the wheel RECORD. The daemon stops if bin/reach-agent's digest is stale.
+new_home record
+incoming="$HOME/.reachable/venv.new"
+site="$incoming/lib/python3.14/site-packages"
+mkdir -p "$incoming/bin" "$site/reachable.dist-info"
+printf '#!/bin/sh\n# %s/bin/python\nexit 0\n' "$incoming" > "$incoming/bin/reach-agent"
+chmod +x "$incoming/bin/reach-agent"
+python3 -c '
+import base64, hashlib, pathlib, sys
+path, record = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+data = path.read_bytes()
+digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+record.write_text("../../../bin/reach-agent,sha256=%s,%s\n" % (digest, len(data)))
+' "$incoming/bin/reach-agent" "$site/reachable.dist-info/RECORD"
+run 'rewrite_incoming_paths "$HOME/.reachable/venv.new" "$HOME/.reachable/venv"' >/dev/null || fail "record: rewrite failed"
+python3 -c '
+import base64, hashlib, pathlib, sys
+script, record = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).read_text().strip()
+data = script.read_bytes()
+digest = "sha256=" + base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+want = "../../../bin/reach-agent,%s,%s" % (digest, len(data))
+raise SystemExit(0 if record == want else 1)
+' "$incoming/bin/reach-agent" "$site/reachable.dist-info/RECORD" || fail "record: RECORD still has the pre-rewrite digest"
+echo "PASS a rewritten script's RECORD digest matches the file"
 if grep -nE '^\s*if ! uninstall_managed_reachable; then' "$ROOT_DIR/install.sh" | grep -v 'uninstall_all' >/dev/null; then
   : # the explicit --uninstall flow still uses it; only the upgrade sites must not
 fi
