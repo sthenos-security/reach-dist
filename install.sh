@@ -173,6 +173,28 @@ download_with_retries() {
     done
 }
 
+# The supported CPython range, in ONE place. It must equal reach-core's pyproject
+# classifiers and the release's wheel matrix (tests/test_installer_python_range.py).
+# Local dev builds (reach-core scripts/build-local-plugin-install.sh) lift only the
+# upper bound by rewriting the marked line; the shipped installer never does.
+REACHABLE_PY_MIN_MINOR=11
+REACHABLE_PY_MAX_MINOR=14   # local-dev-upper-bound
+REACHABLE_PY_RANGE_SENTENCE="Supported: macOS and Linux. Windows is not supported. Requires Python 3.${REACHABLE_PY_MIN_MINOR} to 3.${REACHABLE_PY_MAX_MINOR}."
+
+# Refuse, naming the range and the Python this machine does have (first of
+# $PYTHON, python3, which is the default a user would expect to be used).
+refuse_unsupported_python() {
+    local c found="" path ver
+    for c in "${PYTHON:-}" python3; do
+        [[ -n "$c" ]] && path="$(command -v "$c" 2>/dev/null)" && [[ -x "$path" ]] || continue
+        ver="$("$path" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>/dev/null || true)"
+        if [[ -n "$ver" ]]; then found="Found: Python $ver at $path"; break; fi
+    done
+    echo "$REACHABLE_PY_RANGE_SENTENCE"
+    echo "${found:-Found: no usable Python on PATH}"
+    exit 1
+}
+
 resolve_python_bin() {
     local candidate
     local candidates=()
@@ -212,7 +234,7 @@ resolve_python_bin() {
         local major minor
         major="$(echo "$version" | cut -d. -f1)"
         minor="$(echo "$version" | cut -d. -f2)"
-        if [[ "$major" -gt 3 || ( "$major" -eq 3 && "$minor" -ge 11 ) ]]; then
+        if [[ "$major" -eq 3 && "$minor" -ge "$REACHABLE_PY_MIN_MINOR" && "$minor" -le "$REACHABLE_PY_MAX_MINOR" ]]; then
             # Containers like python:3.11 may expose multiple python3.x
             # binaries, but only the one matching the image has ensurepip.
             # Actually create a test venv; --help passes even without ensurepip.
@@ -961,8 +983,7 @@ esac
 # "python3: command not found" twice and exited 127, never naming the
 # requirement (reach-core docker/install-refusals.sh, no-python case).
 if [[ -z "$LOCAL_WHEEL" && "$UNINSTALL_MODE" != true ]] && ! resolve_python_bin >/dev/null 2>&1; then
-    echo "Error: Python 3.11+ not found"
-    exit 1
+    refuse_unsupported_python
 fi
 if [[ "$UNINSTALL_MODE" != true ]]; then
     apply_version_selection
@@ -1756,8 +1777,7 @@ detect_environment() {
     # Python version. Prefer an explicit PYTHON=... override, then modern
     # python3.x binaries, because macOS can leave /usr/bin/python3 on 3.9.
     if ! PY_BIN="$(resolve_python_bin)"; then
-        print_error "Python 3.11+ not found"
-        exit 1
+        refuse_unsupported_python
     fi
     
     # Check python3-venv is available (common missing package on Debian/Ubuntu ARM64)
