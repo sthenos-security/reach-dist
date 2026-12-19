@@ -3241,6 +3241,88 @@ print_success() {
     echo ""
 }
 
+# B7 C3 path 4, no working runtime. The removal is reach-core's
+# `uninstall_core.py --full` (the same bytes every plugin ships in scripts/, U9),
+# fetched with `uninstall-layout.json` from the release this script resolved and
+# checked by SHA-384 against the signed release manifest, as the wheel is (Q3).
+# This script removes nothing itself: what the records name, the U3 order and the
+# delete guard (only Reachable's default folders, or a folder proven by its own
+# state.db/install.db tables) are uninstall_core's. It exits with its code.
+# The P-384 half authenticates the manifest here (the openssl bootstrap): the
+# ML-DSA half needs the verifier's venv, which a no-runtime host does not have.
+UNINSTALLER_FILES=(uninstall_core.py uninstall-layout.json)
+run_uninstall_without_runtime() {
+    local -a export_args=()
+    [[ $# -eq 0 ]] || export_args=("$@")
+    if [[ ! -e "$HOME/.reachable" && ! -e "$HOME/.reachable-cache" ]]; then
+        print_info "Nothing to uninstall."
+        exit 0
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        print_error "Reachable's program is gone and python3 isn't installed, so nothing could be removed. Install python3 and run this again."
+        exit 1
+    fi
+    if [[ "$ASSUME_YES" != true ]] && ! installer_has_tty; then
+        print_error "No terminal to confirm on. Run again with --yes and --export PATH or --no-export. Nothing was removed."
+        exit 2
+    fi
+    PY_BIN="$(command -v python3)"
+    print_info "Reachable's program is not working here; removing what its records name."
+    apply_version_selection
+    local work
+    work="$(mktemp -d)"
+    # shellcheck disable=SC2064
+    trap "rm -rf '$work'" EXIT
+    local f
+    for f in key-list.json reachable-signed-manifest.json reachable-signed-manifest.json.p384.sig \
+             verify_release_manifest.py constraints.txt "${UNINSTALLER_FILES[@]}"; do
+        if ! (cd "$work" && download_dist_artifact "Downloading $f" "$f" "$f") >/dev/null; then
+            print_error "Could not fetch $f from the release. Nothing was removed."
+            exit 1
+        fi
+    done
+    local sig_name
+    while IFS= read -r sig_name; do
+        [[ -n "$sig_name" ]] || continue
+        if ! (cd "$work" && download_dist_artifact "Downloading $sig_name" "$sig_name" "$sig_name") >/dev/null; then
+            print_error "Could not fetch $sig_name from the release. Nothing was removed."
+            exit 1
+        fi
+    done < <("$PY_BIN" -I -c '
+import json, sys
+doc = json.load(open(sys.argv[1]))
+print("\n".join("key-list." + k["key_id"] + ".sig" for k in doc["keys"] if k["role"] == "root-ecdsa-p384"))
+' "$work/key-list.json")
+    if ! (cd "$work" && _bootstrap_openssl_verify) \
+        || ! "$PY_BIN" -I - "$work" "${UNINSTALLER_FILES[@]}" <<'UNINSTALLER_DIGESTS'
+import hashlib, json, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+digests = {a["name"]: a["sha384"] for a in json.loads((d / "reachable-signed-manifest.json").read_text())["artifacts"]}
+for name in sys.argv[2:]:
+    if digests.get(name) != hashlib.sha384((d / name).read_bytes()).hexdigest():
+        sys.exit(f"{name}: not bound by the release manifest, or its SHA-384 differs")
+UNINSTALLER_DIGESTS
+    then
+        print_error "The uninstaller files did not match the release. Nothing was removed."
+        exit 1
+    fi
+    local code=0
+    if [[ "$ASSUME_YES" == true ]]; then
+        "$PY_BIN" -I "$work/uninstall_core.py" --full --yes ${export_args[@]+"${export_args[@]}"} || code=$?
+    else
+        "$PY_BIN" -I "$work/uninstall_core.py" --full --preview || code=$?
+        if [[ "$code" -eq 0 ]]; then
+            if installer_ask_yes_no "Remove Reachable from this computer?"; then
+                [[ ${#export_args[@]} -gt 0 ]] || export_args=(--no-export)
+                "$PY_BIN" -I "$work/uninstall_core.py" --full --yes ${export_args[@]+"${export_args[@]}"} < /dev/tty || code=$?
+            else
+                print_info "Nothing was removed."
+            fi
+        fi
+    fi
+    exit "$code"
+}
+
 # -----------------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------------
@@ -3260,16 +3342,6 @@ run_uninstall() {
         exit 2
     fi
     recover_interrupted_upgrade
-    if [[ ! -x "$reachctl" ]]; then
-        print_error "No REACHABLE runtime at $HOME/.reachable/venv; the uninstall runs through it."
-        if [[ -e "$HOME/.reachable" ]]; then
-            print_info "$HOME/.reachable exists without a runtime (an install that did not finish)."
-            print_info "Reinstall the runtime and run --uninstall again; no files were removed."
-        else
-            print_info "Nothing to uninstall."
-        fi
-        exit 1
-    fi
     if [[ -n "$UNINSTALL_EXPORT_PATH" ]]; then
         export_args=(--export "$UNINSTALL_EXPORT_PATH")
     elif [[ "$UNINSTALL_NO_EXPORT" == true ]]; then
@@ -3278,6 +3350,10 @@ run_uninstall() {
     if [[ "$ASSUME_YES" == true && ${#export_args[@]} -eq 0 ]]; then
         print_error "Choose --export PATH or --no-export before using --yes. Nothing was removed."
         exit 2
+    fi
+    if [[ ! -x "$reachctl" ]]; then
+        run_uninstall_without_runtime ${export_args[@]+"${export_args[@]}"}
+        return
     fi
     if [[ "$ASSUME_YES" == true ]]; then
         "$reachctl" vibe uninstall --full --yes --workspace "$workspace" "${export_args[@]}"

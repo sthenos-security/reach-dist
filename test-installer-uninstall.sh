@@ -47,11 +47,6 @@ if (cd "$test_dir/app" && HOME="$test_home" bash "$root_dir/install.sh" --uninst
 fi
 test ! -e "$test_home/uninstall-args"
 
-rm "$test_home/.reachable/venv/bin/reachctl"
-if (cd "$test_dir/app" && HOME="$test_home" bash "$root_dir/install.sh" --uninstall --yes --no-export > "$test_dir/no-runtime.out" 2>&1); then
-    echo "uninstall claimed success without its runtime" >&2
-    exit 1
-fi
-test -d "$test_home/.reachable"
+# The no-runtime case is test-installer-uninstall-fallback.sh (T20, B7).
 
 echo "installer uninstall delegation passed"
