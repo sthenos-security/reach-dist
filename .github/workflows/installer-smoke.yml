@@ -44,6 +44,9 @@ jobs:
       - name: Daemon is stopped before every runtime removal
         run: bash ./test-installer-daemon-stop.sh
 
+      - name: The daemon is found by its pid file in ~/.reachable/run
+        run: bash ./test-installer-daemon-run-folder.sh
+
       - name: A workspace that could not be wired is exit 1, never "success"
         run: bash ./test-installer-vibe-setup-exit.sh
 

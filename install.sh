@@ -1488,10 +1488,12 @@ record_install_manifest() {
 # immediately before the old tree is moved aside; `reachctl vibe wire-workspace` (run_vibe_setup)
 # starts it again on the new runtime, and restarts a survivor by itself when
 # the runtime identity it recorded no longer matches (reach_agent/cli.py).
-# The pid files a Reachable daemon can have, wherever the platform put its runtime folder. The daemon's pid file is
-# <runtime folder>/<name>/<name>.pid, <name> being reach-vibe (reach-agent for the legacy name).
+# The pid files a Reachable daemon can have. Since 2026-12-04 it is ~/.reachable/run/reach-vibe.pid, directly in that
+# folder (reach-core reach_agent/state.py runtime_dir). Older builds, which an upgrade still has to stop, used the
+# platform's runtime folder: <runtime folder>/<name>/<name>.pid, <name> being reach-vibe (reach-agent before that).
 managed_daemon_pidfiles() {
     local uid base name
+    [[ -r "$HOME/.reachable/run/reach-vibe.pid" ]] && echo "$HOME/.reachable/run/reach-vibe.pid"
     uid="$(id -u)"
     for base in "${XDG_RUNTIME_DIR:-}" "/run/user/$uid" "/tmp/runtime-$uid" \
                 "$HOME/.reachable/tmp/runtime-$uid" "$HOME/Library/Caches/TemporaryItems"; do
